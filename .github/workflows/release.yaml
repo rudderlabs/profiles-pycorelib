@@ -20,7 +20,8 @@ jobs:
       contents: write
       pull-requests: write
     name: release
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest is now 26.04, and setup-python has no Python 3.9 build for it.
+    runs-on: ubuntu-24.04
     env:
       VERSION: ${{ inputs.whtRelease }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
