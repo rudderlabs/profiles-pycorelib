@@ -2,6 +2,30 @@
 
 A Python Native package that registers the core python models
 
+## Releases
+
+### Stable releases
+
+Squash merge changes to `main` using Conventional Commit titles. release-please opens or updates a `chore: release X.Y.Z` PR with the changelog, manifest and `version.py` bump. Review the version, then squash merge the release PR to create the tag and GitHub release.
+
+Routine releases advance the patch version. The wheel depends on `profiles-rudderstack==<major>.<minor>.*` based on the package version. To coordinate a stable version with WHT, confirm the target WHT major and minor and choose an unused, higher stable version. End the squash commit message of a release-worthy PR with a blank line followed by a `Release-As: 0.27.0` footer (substitute the chosen version, omitting the `v`). Check the generated release PR's version before approving it and keep its original title.
+
+The release workflow builds the wheel from the `vX.Y.Z` tag, attaches the wheel and `profiles_pycorelib_dist_vX.Y.Z.tar.gz` to the GitHub release, and publishes the wheel to PyPI. If an asset upload or publish job fails, select **Re-run failed jobs** in the original run to retry with its existing tag and artifact.
+
+### WHT prereleases and non-production publishing
+
+Cut a `release-candidate/<version>` branch from `main`. Squash merge a release-worthy PR into that branch with the exact WHT version as a `Release-As: 0.27.0-rc.1` footer. Review and merge the generated release PR on the candidate branch. The workflow creates a GitHub prerelease with its wheel and archive. Use a separate stable release PR on `main` when the WHT line is ready for production.
+
+In Actions, run **Publish to a non-production package index** from `main`, entering a GitHub release tag and choosing `pypi-dev-rudder` or `pypi-test`. Both use the wheel attached to the release.
+
+### Release setup
+
+- Confirm the release GitHub App is installed and this repository can access `RELEASE_APP_CLIENT_ID` and `RELEASE_PRIVATE_KEY`.
+- Confirm the production PyPI trusted publisher for `profiles-pycorelib` uses repository `rudderlabs/profiles-pycorelib`, workflow `publish.yaml` and environment `pypi-prod`.
+- For non-production uploads, the private index uses the existing `USER` and `PASSWORD` secrets in `pypi-dev-rudder`. TestPyPI needs its own trusted publisher for `publish-nonproduction.yaml` and `pypi-test`. Both jobs run from `main`.
+- Repository administrators can restrict `pypi-prod` to `main`, protect `v*` tags while allowing the release App to create them, and apply PR review rules to `release-candidate/*`.
+- After the first successful stable release, remove `last-release-sha` from both configs in a `ci:` PR. It marks the main commit used to build the legacy `v0.26.1` release, whose version-only tag commit sits outside main history.
+
 ## Models
 
 - Common Col Union

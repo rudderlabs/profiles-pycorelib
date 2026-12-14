@@ -1,0 +1,109 @@
+name: Publish to a non-production package index
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'GitHub release tag, e.g. v0.26.2-rc.1'
+        required: true
+        type: string
+      environment:
+        description: 'Package index'
+        required: true
+        type: choice
+        options:
+          - pypi-dev-rudder
+          - pypi-test
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.environment }}-${{ inputs.release }}
+  cancel-in-progress: false
+
+jobs:
+  fetch-wheel:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Download wheel from GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release }}
+        run: |
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+            echo "Expected a pycorelib release tag" >&2
+            exit 1
+          fi
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern '*.whl' --dir dist
+
+      - name: Store wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wheel
+          path: dist/*.whl
+          if-no-files-found: error
+          overwrite: true
+
+  publish-private:
+    needs: fetch-wheel
+    if: inputs.environment == 'pypi-dev-rudder'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi-dev-rudder
+      url: https://pypi.dev-rudder.rudderlabs.com/simple/profiles-pycorelib
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Download wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wheel
+          path: dist
+
+      - name: Publish to the private index
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://pypi.dev-rudder.rudderlabs.com
+          user: ${{ secrets.USER }}
+          password: ${{ secrets.PASSWORD }}
+          attestations: false
+
+  publish-test:
+    needs: fetch-wheel
+    if: inputs.environment == 'pypi-test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi-test
+      url: https://test.pypi.org/project/profiles-pycorelib/
+    permissions:
+      id-token: write
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Download wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wheel
+          path: dist
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
