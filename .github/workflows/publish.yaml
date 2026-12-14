@@ -5,6 +5,9 @@ on:
     branches:
       - main
       - 'release-candidate/*'
+  pull_request:
+    branches:
+      - 'release-candidate/*'
 
 permissions: {}
 
@@ -13,8 +16,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-candidate-version:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out candidate PR
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Check WHT line in proposed manifest
+        env:
+          RELEASE_BRANCH: ${{ github.base_ref }}
+        run: bash .github/scripts/check-release-channel.sh "$RELEASE_BRANCH"
+
   release-please:
-    if: '!github.event.deleted'
+    if: github.event_name == 'push' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -29,33 +54,15 @@ jobs:
         with:
           egress-policy: audit
 
+      - name: Check out current release branch
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
       - name: Check release channel before tagging
         id: channel
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          manifest=$(gh api --method GET -H 'Accept: application/vnd.github.raw+json' \
-            "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json" \
-            -f "ref=${GITHUB_REF_NAME}")
-          version=$(jq -er '.["."] | strings' <<< "$manifest")
-          number='(0|[1-9][0-9]*)'
-          stable="^${number}\.${number}\.${number}$"
-          prerelease="^${number}\.${number}\.${number}-(alpha|beta|rc)\.${number}$"
-          expected=$stable
-          skip_release=false
-          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
-            expected=$prerelease
-            if [[ "$version" =~ $stable ]]; then
-              # A new candidate branch inherits the stable version from main.
-              skip_release=true
-            fi
-          fi
-          if [[ "$skip_release" == false && ! "$version" =~ $expected ]]; then
-            echo "Version $version is invalid for $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
-
-          echo "skip_release=$skip_release" >> "$GITHUB_OUTPUT"
+        run: bash .github/scripts/check-release-channel.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Generate GitHub App token
         id: generate-token
@@ -188,8 +195,37 @@ jobs:
           gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
             release-files/dist/*.whl "release-files/profiles_pycorelib_dist_${RELEASE_TAG}.tar.gz"
 
-  publish-to-pypi:
+  publish-dev:
     needs: [release-please, attach-release-assets]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi-dev-rudder
+      url: https://pypi.dev-rudder.rudderlabs.com/simple/profiles-pycorelib
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Download release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Publish the wheel to the internal package index
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: release-files/dist/
+          repository-url: https://pypi.dev-rudder.rudderlabs.com
+          user: ${{ secrets.USER }}
+          password: ${{ secrets.PASSWORD }}
+          attestations: false
+
+  publish-to-pypi:
+    needs: [release-please, publish-dev]
     if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -214,3 +250,32 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: release-files/dist/
+
+  notify-rudder-sources:
+    needs: [release-please, publish-to-pypi]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Generate App token for rudder-sources
+        id: dispatch-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PRIVATE_KEY }}
+          owner: rudderlabs
+          repositories: rudder-sources
+          permission-contents: write
+
+      - name: Dispatch stable release to rudder-sources
+        uses: peter-evans/repository-dispatch@ff45666b9427631e3450c54a1bcbee4d9ff4d7c0 # v3.0.0
+        with:
+          token: ${{ steps.dispatch-token.outputs.token }}
+          repository: rudderlabs/rudder-sources
+          event-type: new-release
+          client-payload: '{"version": "${{ needs.release-please.outputs.tag_name }}", "library_name": "profiles-pycorelib"}'
