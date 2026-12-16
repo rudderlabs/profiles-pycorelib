@@ -1,52 +1,281 @@
-name: publish
+name: Release profiles-pycorelib
+
 on:
-  workflow_dispatch:
-    inputs:
-      release:
-        description: 'The pycorelib release, e.g. v0.0.1-rc.1'
-        required: true
-        type: string
-      environment:
-        type: choice
-        description: pypi environment
-        options:
-        - pypi-dev-rudder
-        - pypi-test
-        - pypi-prod
-      
-permissions:
-  contents: read
+  push:
+    branches:
+      - main
+      - 'release-candidate/*'
+  pull_request:
+    branches:
+      - 'release-candidate/*'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  profiles-pycorelib:
-    name: publish profiles-pycorelib
-    runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ inputs.release }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      USER: ${{ secrets.USER }}
-      PASSWORD: ${{ secrets.PASSWORD }}
-    environment:
-      name: ${{ inputs.environment }}
-      url: ${{ vars.URL }}/profiles-pycorelib
+  check-candidate-version:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
-      contents: write
-      pull-requests: write
-      id-token: write
+      contents: read
     steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
-      - name: download
-        shell: bash
-        run: |
-          gh release download ${VERSION} --repo github.com/rudderlabs/profiles-pycorelib --pattern "profiles_pycorelib_dist_${VERSION}.tar.gz" -O ./dist.tar.gz
-          tar -zxvf dist.tar.gz
-      - name: publish
-        uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e # v1.13.0
+      - name: Check out candidate PR
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
-          repository-url: ${{ vars.REPOSITORY_URL }}
-          user: ${{ env.USER || '__token__' }}
-          password: ${{ env.PASSWORD || '' }}
+          persist-credentials: false
+
+      - name: Check WHT line in proposed manifest
+        env:
+          RELEASE_BRANCH: ${{ github.base_ref }}
+        run: bash .github/scripts/check-release-channel.sh "$RELEASE_BRANCH"
+
+  release-please:
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out current release branch
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Check release channel before tagging
+        id: channel
+        run: bash .github/scripts/check-release-channel.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Generate GitHub App token
+        id: generate-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.generate-token.outputs.token }}
+          target-branch: ${{ github.ref_name }}
+          config-file: ${{ github.ref == 'refs/heads/main' && 'release-please-config.json' || 'release-please-prerelease-config.json' }}
+          manifest-file: .release-please-manifest.json
+          skip-github-release: ${{ steps.channel.outputs.skip_release }}
+
+  build:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    # setup-python still provides Python 3.9 on this runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+      RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out release tag
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
+          persist-credentials: false
+
+      - name: Verify checked-out release commit
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$RELEASE_SHA" ]]; then
+            echo "Tag $RELEASE_TAG does not point to release commit $RELEASE_SHA" >&2
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.9'
+
+      - name: Build wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel
+
+      - name: Verify tag and wheel metadata
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import runpy
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          from packaging.version import Version
+
+          tag = os.environ["RELEASE_TAG"]
+          stable = os.environ["GITHUB_REF"] == "refs/heads/main"
+          number = r"(?:0|[1-9][0-9]*)"
+          base = rf"v{number}\.{number}\.{number}"
+          pattern = base if stable else rf"{base}-(?:alpha|beta|rc)\.{number}"
+          if not re.fullmatch(pattern, tag):
+              raise SystemExit(f"Unexpected tag for this release branch: {tag}")
+
+          source_version = runpy.run_path("version.py")["version"]
+          if source_version != tag:
+              raise SystemExit(f"Tag {tag} does not match version.py: {source_version}")
+
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              metadata_file, = (name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
+              metadata = BytesParser().parsebytes(archive.read(metadata_file))
+          expected_version = str(Version(tag))
+          if metadata["Name"] != "profiles-pycorelib" or metadata["Version"] != expected_version:
+              raise SystemExit(f"Expected profiles-pycorelib {expected_version} metadata in {wheel}")
+          PY
+
+      - name: Archive the wheel for GitHub release consumers
+        run: tar -czf "profiles_pycorelib_dist_${RELEASE_TAG}.tar.gz" dist
+
+      - name: Store release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: |
+            dist/*.whl
+            profiles_pycorelib_dist_*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  attach-release-assets:
+    needs: [release-please, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Download release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Attach wheel and archive to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+            release-files/dist/*.whl "release-files/profiles_pycorelib_dist_${RELEASE_TAG}.tar.gz"
+
+  publish-dev:
+    needs: [release-please, attach-release-assets]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi-dev-rudder
+      url: https://pypi.dev-rudder.rudderlabs.com/simple/profiles-pycorelib
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Download release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Publish the wheel to the internal package index
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: release-files/dist/
+          repository-url: https://pypi.dev-rudder.rudderlabs.com
+          user: ${{ secrets.USER }}
+          password: ${{ secrets.PASSWORD }}
+          attestations: false
+
+  publish-to-pypi:
+    needs: [release-please, publish-dev]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi-prod
+      url: https://pypi.org/project/profiles-pycorelib/
+    permissions:
+      id-token: write
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Download release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Publish the wheel to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: release-files/dist/
+
+  notify-rudder-sources:
+    needs: [release-please, publish-to-pypi]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (audit outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Generate App token for rudder-sources
+        id: dispatch-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PRIVATE_KEY }}
+          owner: rudderlabs
+          repositories: rudder-sources
+          permission-contents: write
+
+      - name: Dispatch stable release to rudder-sources
+        uses: peter-evans/repository-dispatch@ff45666b9427631e3450c54a1bcbee4d9ff4d7c0 # v3.0.0
+        with:
+          token: ${{ steps.dispatch-token.outputs.token }}
+          repository: rudderlabs/rudder-sources
+          event-type: new-release
+          client-payload: '{"version": "${{ needs.release-please.outputs.tag_name }}", "library_name": "profiles-pycorelib"}'
